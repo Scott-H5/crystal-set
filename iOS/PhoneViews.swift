@@ -109,6 +109,8 @@ struct FavoritesScreen: View {
     // Whether Edit mode is on. The Edit button turns it on and off; this
     // screen keeps it itself (see `.environment` below) so it can tell.
     @State private var editMode: EditMode = .inactive
+    // The diagnostic log switch in the More menu (see Shared/DiagnosticLog.swift).
+    @AppStorage(DiagnosticLog.defaultsKey) private var diagnosticLogOn = false
 
     var body: some View {
         // A NavigationStack gives the screen its title bar and toolbar.
@@ -206,6 +208,18 @@ struct FavoritesScreen: View {
                             model.showingExporter = true
                         }
                         .disabled(model.favorites.isEmpty)
+
+                        Divider()
+
+                        // For finding stream problems: records playback events
+                        // in the app, and shares them as a text file.
+                        Toggle("Keep Diagnostic Log", isOn: $diagnosticLogOn)
+                        if FileManager.default.fileExists(atPath: DiagnosticLog.fileURL.path) {
+                            ShareLink("Share Diagnostic Log", item: DiagnosticLog.fileURL)
+                            Button("Clear Diagnostic Log", role: .destructive) {
+                                DiagnosticLog.clear()
+                            }
+                        }
                     } label: {
                         Label("More", systemImage: "ellipsis.circle")
                     }

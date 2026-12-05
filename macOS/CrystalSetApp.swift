@@ -11,6 +11,8 @@
 
 // SwiftUI is Apple's toolkit for describing windows, buttons and menus.
 import SwiftUI
+// AppKit gives the Finder reveal in the diagnostic log items below.
+import AppKit
 
 // `@main` marks where the program begins. An `App` describes the app's windows and menus.
 @main
@@ -72,6 +74,27 @@ struct StationCommands: Commands {
             Button("Export Favorites…") { model.showingExporter = true }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(model.favorites.isEmpty)
+
+            // For finding stream problems (see Shared/DiagnosticLog.swift).
+            // The same switch as the iPhone's More menu, and the same file.
+            // Reading the setting here and sending objectWillChange refreshes
+            // these items when they change.
+            Divider()
+            Toggle("Keep Diagnostic Log", isOn: Binding(
+                get: { DiagnosticLog.isOn },
+                set: { on in
+                    UserDefaults.standard.set(on, forKey: DiagnosticLog.defaultsKey)
+                    model.objectWillChange.send()
+                }))
+            Button("Show Diagnostic Log in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([DiagnosticLog.fileURL])
+            }
+            .disabled(!FileManager.default.fileExists(atPath: DiagnosticLog.fileURL.path))
+            Button("Clear Diagnostic Log") {
+                DiagnosticLog.clear()
+                model.objectWillChange.send()
+            }
+            .disabled(!FileManager.default.fileExists(atPath: DiagnosticLog.fileURL.path))
         }
         // No printing in this app; frees Command-P for Pause.
         CommandGroup(replacing: .printItem) {}

@@ -114,6 +114,8 @@ final class Player: ObservableObject {
     private var playingSince: Date?
     // The "no sound for too long" watchdog (see watchForStall).
     private var stallTask: Task<Void, Never>?
+    // While playing, notes the position every 5 seconds in the diagnostic log.
+    private var sampleTask: Task<Void, Never>?
     // True while a stream is being opened. AVPlayer reports "paused" during
     // that time, which mustn't be mistaken for someone pausing it.
     private var isOpeningStream = false
@@ -212,9 +214,12 @@ final class Player: ObservableObject {
         loadTask?.cancel()
         reconnectTask?.cancel()
         reconnectTask = nil
-        avPlayer.pause()
+        // Fully close the old stream before opening the new one, as a stop
+        // does (see releaseStream), rather than just pausing it.
+        releaseStream()
         isOpeningStream = true
         self.station = station
+        DiagnosticLog.note("connect \(station.name) (quietly: \(quietly))")
         if !quietly { streamTitle = "" }
         state = .connecting
         if !quietly { announce("Connecting to \(station.name)") }
@@ -458,6 +463,7 @@ final class Player: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
         let item = AVPlayerItem(url: url)
+        DiagnosticLog.note("start \(url.absoluteString)")
 
         // Listen for show titles sent by the stream.
         let delegate = MetadataDelegate { [weak self] title in
@@ -501,6 +507,46 @@ final class Player: ObservableObject {
                         guard let self, let item, item === self.avPlayer.currentItem else { return }
                         let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                         self.connectionLost(error?.localizedDescription ?? "the connection was lost.")
+                    }
+                },
+        ]
+
+        // More diagnostic-log entries (see Shared/DiagnosticLog.swift). They
+        // only add lines while the log is on: the buffer running dry or
+        // refilling, stalls, and the stream's own access and error logs.
+        endObservers += [
+            item.publisher(for: \.isPlaybackBufferEmpty)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] empty in
+                    MainActor.assumeIsolated {
+                        guard let self, let item, item === self.avPlayer.currentItem else { return }
+                        DiagnosticLog.note("buffer \(empty ? "EMPTY" : "refilled") (\(self.playbackSnapshot()))")
+                    }
+                },
+            center.publisher(for: AVPlayerItem.playbackStalledNotification, object: item)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let item, item === self.avPlayer.currentItem else { return }
+                        DiagnosticLog.note("stalled (\(self.playbackSnapshot()))")
+                    }
+                },
+            center.publisher(for: AVPlayerItem.newAccessLogEntryNotification, object: item)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let item, item === self.avPlayer.currentItem,
+                              let event = item.accessLog()?.events.last else { return }
+                        DiagnosticLog.note("access log: server \(event.serverAddress ?? "?"), stalls \(event.numberOfStalls), bitrate \(Int(event.observedBitrate))")
+                    }
+                },
+            center.publisher(for: AVPlayerItem.newErrorLogEntryNotification, object: item)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let item, item === self.avPlayer.currentItem,
+                              let event = item.errorLog()?.events.last else { return }
+                        DiagnosticLog.note("error log: \(event.errorComment ?? "no comment") (status \(event.errorStatusCode), domain \(event.errorDomain))")
                     }
                 },
         ]
@@ -559,6 +605,15 @@ final class Player: ObservableObject {
         }
     }
 
+    /// Describes the playback position, for the diagnostic log: where the
+    /// listening point is, and how far the stream has loaded ahead of it.
+    private func playbackSnapshot() -> String {
+        let position = avPlayer.currentTime().seconds
+        let loaded = avPlayer.currentItem?.loadedTimeRanges.map { $0.timeRangeValue } ?? []
+        let loadedTo = loaded.map { ($0.start + $0.duration).seconds }.max() ?? 0
+        return String(format: "position %.1fs, loaded to %.1fs", position, loadedTo)
+    }
+
     /// Called when the stream errors, ends, or goes silent too long.
     ///
     /// A station that never played fails straight away; it's probably a bad
@@ -567,6 +622,7 @@ final class Player: ObservableObject {
     /// Only the first drop is announced ("Connection lost. Reconnecting"), so
     /// VoiceOver isn't interrupted on every try; success says "Reconnected".
     private func connectionLost(_ reason: String) {
+        DiagnosticLog.note("connection lost: \(reason) (\(playbackSnapshot()))")
         // Pause and Stop cancel reconnecting, so only a station that's meant
         // to be on (playing or connecting) is reconnected.
         guard let station, state == .playing || state == .connecting else { return }
@@ -605,6 +661,7 @@ final class Player: ObservableObject {
 
     // Called whenever AVPlayer's own status changes.
     private func timeControlChanged(_ status: AVPlayer.TimeControlStatus) {
+        DiagnosticLog.note("status \(status) (\(playbackSnapshot()))")
         switch status {
         case .playing:
             // Sound is coming out, so the stream is healthy: call off the watchdog.
@@ -612,6 +669,17 @@ final class Player: ObservableObject {
             stallTask = nil
             isOpeningStream = false
             hasPlayed = true
+            if DiagnosticLog.isOn {
+                sampleTask?.cancel()
+                sampleTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        guard !Task.isCancelled, let self,
+                              self.avPlayer.timeControlStatus == .playing else { return }
+                        DiagnosticLog.note("sample (\(self.playbackSnapshot()))")
+                    }
+                }
+            }
             if state != .playing {
                 let wasConnecting = state == .connecting
                 state = .playing
